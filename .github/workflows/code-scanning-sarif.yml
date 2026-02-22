@@ -1,0 +1,150 @@
+name: Code Scanning with AI Review
+
+on:
+  push:
+    branches: [main, master, develop]
+    paths:
+      - '**.py'
+      - '**.scala'
+      - '**.sql'
+      - '**.tf'
+  
+  pull_request:
+    branches: [main, master, develop]
+    paths:
+      - '**.py'
+      - '**.scala'
+      - '**.sql'
+      - '**.tf'
+  
+  schedule:
+    # Run weekly scan on main branch
+    - cron: '0 0 * * 0'
+  
+  workflow_dispatch:
+
+jobs:
+  sarif-review:
+    name: Generate SARIF Report
+    runs-on: ubuntu-latest
+    
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      
+      - name: Clone AI Code Review Assistant
+        run: |
+          cd $HOME
+          git clone https://github.com/YOUR-ORG/AI-CodeReview-Assistant.git
+          cd AI-CodeReview-Assistant
+          npm ci
+      
+      - name: Start Review Server
+        run: |
+          cd $HOME/AI-CodeReview-Assistant
+          npm run server &
+          sleep 10
+          timeout 30 bash -c 'until curl -f http://localhost:5001/api/health 2>/dev/null; do sleep 2; done'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      
+      - name: Find files to review
+        id: find-files
+        run: |
+          # Find all Python, Scala, SQL, and Terraform files
+          FILES=$(find . -type f \( -name "*.py" -o -name "*.scala" -o -name "*.sql" -o -name "*.tf" \) \
+            ! -path "*/node_modules/*" \
+            ! -path "*/.venv/*" \
+            ! -path "*/venv/*" \
+            ! -path "*/__pycache__/*" \
+            ! -path "*/.git/*" \
+            ! -path "*/build/*" \
+            ! -path "*/dist/*" | head -100)  # Limit to 100 files
+          
+          if [ -z "$FILES" ]; then
+            echo "No files to review"
+            echo "has_files=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          echo "has_files=true" >> $GITHUB_OUTPUT
+          echo "$FILES" > files_to_review.txt
+          echo "Found $(wc -l < files_to_review.txt) files to review"
+      
+      - name: Generate SARIF Report
+        if: steps.find-files.outputs.has_files == 'true'
+        run: |
+          cd $HOME/AI-CodeReview-Assistant
+          
+          FILES=$(cat $GITHUB_WORKSPACE/files_to_review.txt | tr '\n' ' ')
+          
+          # Run review with SARIF output
+          npm run review -- \
+            --format sarif \
+            --output $GITHUB_WORKSPACE/results.sarif \
+            --api-url http://localhost:5001/api \
+            $FILES || true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      
+      - name: Convert to SARIF format
+        if: steps.find-files.outputs.has_files == 'true'
+        run: |
+          # Ensure SARIF file exists and is valid
+          if [ -f results.sarif ]; then
+            echo "SARIF file generated successfully"
+            cat results.sarif | jq '.' > /dev/null || echo "Warning: SARIF may not be valid JSON"
+          else
+            echo "Creating empty SARIF file"
+            cat > results.sarif << 'EOF'
+          {
+            "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [
+              {
+                "tool": {
+                  "driver": {
+                    "name": "AI Code Review Assistant",
+                    "informationUri": "https://github.com/YOUR-ORG/AI-CodeReview-Assistant",
+                    "version": "1.0.0"
+                  }
+                },
+                "results": []
+              }
+            ]
+          }
+          EOF
+          fi
+      
+      - name: Upload SARIF to GitHub
+        if: steps.find-files.outputs.has_files == 'true'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: results.sarif
+          category: ai-code-review
+      
+      - name: Upload SARIF as artifact
+        if: steps.find-files.outputs.has_files == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sarif-results
+          path: results.sarif
+          retention-days: 90
+      
+      - name: Cleanup
+        if: always()
+        run: |
+          pkill -f "node.*server/index" || true

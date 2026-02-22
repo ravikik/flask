@@ -1,0 +1,168 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AI Code Review Configuration",
+  "description": "Configuration file for AI Code Review Assistant",
+  
+  "review": {
+    "threshold": 70,
+    "failOnSeverity": ["critical"],
+    "warnOnSeverity": ["high"],
+    "enabledLanguages": ["python", "scala", "sql", "terraform"],
+    "autoFix": false
+  },
+  
+  "patterns": {
+    "include": [
+      "src/**/*.py",
+      "lib/**/*.scala",
+      "sql/**/*.sql",
+      "terraform/**/*.tf"
+    ],
+    "exclude": [
+      "**/test_*.py",
+      "**/*_test.py",
+      "**/tests/**",
+      "**/migrations/**",
+      "**/__pycache__/**",
+      "**/node_modules/**",
+      "**/.venv/**",
+      "**/venv/**",
+      "**/build/**",
+      "**/dist/**",
+      "**/*.generated.*"
+    ]
+  },
+  
+  "customRules": [
+    {
+      "id": "no-print-statements",
+      "name": "Avoid print statements in production code",
+      "enabled": true,
+      "language": "python",
+      "pattern": "^(?!.*#.*print).*\\bprint\\s*\\(",
+      "severity": "low",
+      "category": "best-practice",
+      "message": "Avoid using print statements. Use proper logging instead.",
+      "suggestion": "Replace with logging: import logging; logger = logging.getLogger(__name__); logger.info(...)"
+    },
+    {
+      "id": "require-docstrings",
+      "name": "Public functions should have docstrings",
+      "enabled": false,
+      "language": "python",
+      "pattern": "^def\\s+(?!_)[a-zA-Z][a-zA-Z0-9_]*\\s*\\([^)]*\\)\\s*:",
+      "severity": "info",
+      "category": "maintainability",
+      "message": "Public functions should include docstrings",
+      "suggestion": "Add a docstring describing the function's purpose, parameters, and return value"
+    },
+    {
+      "id": "flask-no-debug-production",
+      "name": "Flask debug mode should not be enabled in production",
+      "enabled": true,
+      "language": "python",
+      "pattern": "app\\.run\\s*\\([^)]*debug\\s*=\\s*True",
+      "severity": "critical",
+      "category": "security",
+      "message": "Debug mode should never be enabled in production",
+      "suggestion": "Use app.run(debug=False) or remove debug parameter for production"
+    },
+    {
+      "id": "scala-no-null",
+      "name": "Avoid null in Scala",
+      "enabled": true,
+      "language": "scala",
+      "pattern": "\\bnull\\b(?!.*//.*null)",
+      "severity": "medium",
+      "category": "best-practice",
+      "message": "Avoid using null in Scala. Use Option instead.",
+      "suggestion": "Replace null with None or Option(value)"
+    },
+    {
+      "id": "spark-cache-expensive",
+      "name": "Cache expensive DataFrame operations",
+      "enabled": true,
+      "language": "scala",
+      "checkFunction": "checkSparkCaching",
+      "severity": "high",
+      "category": "performance",
+      "message": "DataFrame is used multiple times without caching",
+      "suggestion": "Add .cache() or .persist() before multiple actions"
+    },
+    {
+      "id": "sql-select-star",
+      "name": "Avoid SELECT *",
+      "enabled": true,
+      "language": "sql",
+      "pattern": "SELECT\\s+\\*\\s+FROM",
+      "severity": "medium",
+      "category": "performance",
+      "message": "SELECT * can be inefficient. Select only required columns.",
+      "suggestion": "List specific columns: SELECT col1, col2 FROM ..."
+    },
+    {
+      "id": "terraform-hardcoded-secrets",
+      "name": "No hardcoded secrets in Terraform",
+      "enabled": true,
+      "language": "terraform",
+      "pattern": "(password|secret|api_key)\\s*=\\s*[\"'][^\"']+[\"']",
+      "severity": "critical",
+      "category": "security",
+      "message": "Hardcoded secrets detected in Terraform config",
+      "suggestion": "Use variables or secret management: var.db_password or data.aws_secretsmanager_secret"
+    }
+  ],
+  
+  "github": {
+    "enablePRComments": true,
+    "enableSARIF": true,
+    "commentOnSuccess": false,
+    "collapseSuccessfulChecks": true,
+    "maxIssuesInComment": 10,
+    "requireReviewApproval": false
+  },
+  
+  "ai": {
+    "provider": "anthropic",
+    "model": "claude-3-5-sonnet-20241022",
+    "maxTokens": 4096,
+    "temperature": 0.1,
+    "enableAIAnalysis": true,
+    "fallbackToInternalRules": true
+  },
+  
+  "output": {
+    "formats": ["json", "markdown", "sarif"],
+    "includeRefactoredCode": true,
+    "includeMetrics": true,
+    "verboseLogging": false
+  },
+  
+  "performance": {
+    "maxFilesPerBatch": 50,
+    "maxFileSizeKB": 500,
+    "timeoutSeconds": 300,
+    "parallelReviews": 3
+  },
+  
+  "notifications": {
+    "slack": {
+      "enabled": false,
+      "webhookUrl": "",
+      "notifyOn": ["critical", "high"],
+      "channel": "#code-review"
+    },
+    "email": {
+      "enabled": false,
+      "recipients": [],
+      "notifyOn": ["critical"]
+    }
+  },
+  
+  "metadata": {
+    "version": "1.0.0",
+    "lastUpdated": "2026-02-18",
+    "project": "Flask Application",
+    "team": "Engineering"
+  }
+}

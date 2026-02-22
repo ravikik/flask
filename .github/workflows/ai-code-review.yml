@@ -1,0 +1,247 @@
+name: AI Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '**.py'
+      - '**.scala'
+      - '**.sql'
+      - '**.tf'
+
+  # Allow manual trigger
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Target branch to compare against'
+        required: false
+        default: 'main'
+
+jobs:
+  code-review:
+    name: AI-Powered Code Review
+    runs-on: ubuntu-latest
+    
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for diff analysis
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      
+      - name: Clone AI Code Review Assistant
+        run: |
+          cd $HOME
+          git clone https://github.com/YOUR-ORG/AI-CodeReview-Assistant.git
+          cd AI-CodeReview-Assistant
+          npm ci
+      
+      - name: Start Review Server
+        run: |
+          cd $HOME/AI-CodeReview-Assistant
+          npm run server &
+          sleep 10
+          # Wait for server to be ready
+          timeout 30 bash -c 'until curl -f http://localhost:5001/api/health 2>/dev/null; do sleep 2; done'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      
+      - name: Get changed files
+        id: changed-files
+        run: |
+          if [ "${{ github.event_name }}" == "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE_SHA="origin/${{ github.event.inputs.target_branch || 'main' }}"
+            HEAD_SHA="${{ github.sha }}"
+          fi
+          
+          # Get changed Python, Scala, SQL, and Terraform files
+          CHANGED_FILES=$(git diff --name-only --diff-filter=ACM "$BASE_SHA" "$HEAD_SHA" | \
+            grep -E '\.(py|scala|sql|tf)$' || true)
+          
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "No relevant files changed"
+            echo "files_changed=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          echo "files_changed=true" >> $GITHUB_OUTPUT
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+          
+          # Save to file for next step
+          echo "$CHANGED_FILES" > changed_files.txt
+      
+      - name: Run AI Code Review
+        if: steps.changed-files.outputs.files_changed == 'true'
+        id: review
+        run: |
+          cd $HOME/AI-CodeReview-Assistant
+          
+          # Read files and run review
+          FILES=$(cat $GITHUB_WORKSPACE/changed_files.txt | tr '\n' ' ')
+          
+          # Convert to absolute paths
+          FILE_PATHS=""
+          for file in $FILES; do
+            FILE_PATHS="$FILE_PATHS $GITHUB_WORKSPACE/$file"
+          done
+          
+          # Run review with JSON and Markdown output
+          npm run review -- \
+            --format json \
+            --output $GITHUB_WORKSPACE/review-results.json \
+            --api-url http://localhost:5001/api \
+            --threshold 70 \
+            $FILE_PATHS || echo "review_failed=true" >> $GITHUB_OUTPUT
+          
+          # Also generate markdown for PR comment
+          npm run review -- \
+            --format markdown \
+            --output $GITHUB_WORKSPACE/review-comment.md \
+            --api-url http://localhost:5001/api \
+            $FILE_PATHS || true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      
+      - name: Parse Review Results
+        if: steps.changed-files.outputs.files_changed == 'true'
+        id: parse-results
+        run: |
+          if [ ! -f review-results.json ]; then
+            echo "No review results found"
+            exit 0
+          fi
+          
+          # Extract summary stats using jq
+          TOTAL_ISSUES=$(jq '.summary.totalIssues' review-results.json)
+          CRITICAL_COUNT=$(jq '.summary.criticalCount' review-results.json)
+          HIGH_COUNT=$(jq '.summary.highCount' review-results.json)
+          AVG_SCORE=$(jq '.summary.averageScore' review-results.json)
+          
+          echo "total_issues=$TOTAL_ISSUES" >> $GITHUB_OUTPUT
+          echo "critical_count=$CRITICAL_COUNT" >> $GITHUB_OUTPUT
+          echo "high_count=$HIGH_COUNT" >> $GITHUB_OUTPUT
+          echo "avg_score=$AVG_SCORE" >> $GITHUB_OUTPUT
+          
+          echo "📊 Review Summary:"
+          echo "  Total Issues: $TOTAL_ISSUES"
+          echo "  Critical: $CRITICAL_COUNT"
+          echo "  High: $HIGH_COUNT"
+          echo "  Average Score: $AVG_SCORE"
+      
+      - name: Comment on PR
+        if: github.event_name == 'pull_request' && steps.changed-files.outputs.files_changed == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            
+            // Read markdown report
+            let comment = '## 🤖 AI Code Review Results\n\n';
+            
+            if (fs.existsSync('review-comment.md')) {
+              const reviewContent = fs.readFileSync('review-comment.md', 'utf8');
+              comment += reviewContent;
+            } else {
+              comment += '⚠️ Review results not available\n';
+            }
+            
+            comment += '\n\n---\n';
+            comment += `📊 **Summary**: `;
+            comment += `${context.payload.pull_request.head.sha.substring(0, 7)} - `;
+            comment += `Score: ${{ steps.parse-results.outputs.avg_score }}/100 | `;
+            comment += `Issues: ${{ steps.parse-results.outputs.total_issues }} `;
+            comment += `(🔴 ${{ steps.parse-results.outputs.critical_count }} critical, `;
+            comment += `🟠 ${{ steps.parse-results.outputs.high_count }} high)\n\n`;
+            comment += `*Powered by AI Code Review Assistant*`;
+            
+            // Find existing bot comment
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            
+            const botComment = comments.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('AI Code Review Results')
+            );
+            
+            if (botComment) {
+              // Update existing comment
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: comment
+              });
+            } else {
+              // Create new comment
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: comment
+              });
+            }
+      
+      - name: Upload Review Results
+        if: steps.changed-files.outputs.files_changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-review-results
+          path: |
+            review-results.json
+            review-comment.md
+          retention-days: 30
+      
+      - name: Check Quality Gate
+        if: steps.changed-files.outputs.files_changed == 'true'
+        run: |
+          CRITICAL_COUNT=${{ steps.parse-results.outputs.critical_count }}
+          HIGH_COUNT=${{ steps.parse-results.outputs.high_count }}
+          AVG_SCORE=${{ steps.parse-results.outputs.avg_score }}
+          
+          echo "Quality Gate Check:"
+          echo "  Critical Issues: $CRITICAL_COUNT (max: 0)"
+          echo "  High Issues: $HIGH_COUNT (max: 5)"
+          echo "  Average Score: $AVG_SCORE (min: 70)"
+          
+          if [ "$CRITICAL_COUNT" -gt 0 ]; then
+            echo "❌ FAILED: Critical issues found"
+            exit 1
+          fi
+          
+          if [ "$HIGH_COUNT" -gt 5 ]; then
+            echo "⚠️  WARNING: Too many high severity issues ($HIGH_COUNT > 5)"
+            # Uncomment to fail on high issues:
+            # exit 1
+          fi
+          
+          if [ "$AVG_SCORE" -lt 70 ]; then
+            echo "⚠️  WARNING: Average score below threshold ($AVG_SCORE < 70)"
+            # Uncomment to fail on low score:
+            # exit 1
+          fi
+          
+          echo "✅ Quality gate passed"
+      
+      - name: Cleanup
+        if: always()
+        run: |
+          # Stop server
+          pkill -f "node.*server/index" || true
